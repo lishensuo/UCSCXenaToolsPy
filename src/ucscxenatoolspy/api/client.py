@@ -2,9 +2,27 @@
 
 from __future__ import annotations
 
+import time
 from typing import Any
 
 import httpx
+
+_RETRYABLE_STATUS_CODES = frozenset({408, 429, 500, 502, 503, 504})
+
+
+def _is_retryable_error(exc: Exception) -> bool:
+    """Return True only for transient network or HTTP errors."""
+    if isinstance(exc, httpx.HTTPStatusError):
+        return exc.response is not None and exc.response.status_code in _RETRYABLE_STATUS_CODES
+    return isinstance(
+        exc,
+        (
+            httpx.TimeoutException,
+            httpx.ConnectError,
+            httpx.RemoteProtocolError,
+            httpx.NetworkError,
+        ),
+    )
 
 
 class XenaClient:
@@ -14,10 +32,12 @@ class XenaClient:
     the {host}/data/ endpoint.
 
     Args:
-        timeout: Request timeout in seconds.
-        max_retries: Maximum retry attempts for failed requests.
+        timeout: Request read timeout in seconds, or an explicit ``httpx.Timeout``.
+        max_retries: Maximum retry attempts for transient failures.
         verify: SSL certificate verification. Default False to match
             R package behavior. Set True for production use.
+        connect_timeout: TCP/TLS connect timeout in seconds when ``timeout`` is a float.
+        backoff_factor: Exponential backoff base delay in seconds between retries.
 
     Example:
         >>> client = XenaClient()
@@ -26,16 +46,32 @@ class XenaClient:
 
     def __init__(
         self,
-        timeout: float = 30.0,
+        timeout: float | httpx.Timeout = 30.0,
         max_retries: int = 3,
         verify: bool = False,
+        connect_timeout: float = 10.0,
+        backoff_factor: float = 0.5,
     ):
+        if max_retries < 1:
+            raise ValueError("max_retries must be >= 1")
         self.timeout = timeout
+        self.connect_timeout = connect_timeout
+        self.backoff_factor = backoff_factor
         self.max_retries = max_retries
         self.verify = verify
+        if isinstance(timeout, httpx.Timeout):
+            resolved_timeout = timeout
+        else:
+            read_timeout = float(timeout)
+            resolved_timeout = httpx.Timeout(
+                connect=min(float(connect_timeout), read_timeout),
+                read=read_timeout,
+                write=min(15.0, read_timeout),
+                pool=min(10.0, read_timeout),
+            )
         self._client = httpx.Client(
             verify=verify,
-            timeout=timeout,
+            timeout=resolved_timeout,
             follow_redirects=True,
         )
 
@@ -50,8 +86,7 @@ class XenaClient:
             Parsed JSON response.
 
         Raises:
-            httpx.HTTPStatusError: If the server returns an error status.
-            RuntimeError: If all retry attempts fail.
+            RuntimeError: If a non-retryable error occurs or all retry attempts fail.
         """
         url = f"{host}/data/"
 
@@ -67,11 +102,14 @@ class XenaClient:
                 )
                 resp.raise_for_status()
                 return resp.json()
-            except (httpx.HTTPError, Exception) as e:
-                if attempt < self.max_retries:
+            except Exception as e:
+                if attempt < self.max_retries and _is_retryable_error(e):
+                    delay = self.backoff_factor * (2 ** (attempt - 1))
+                    if delay > 0:
+                        time.sleep(delay)
                     continue
                 raise RuntimeError(
-                    f"Failed to query {url} after {self.max_retries} attempts: {e}"
+                    f"Failed to query {url} after {attempt} attempt(s): {e}"
                 ) from e
 
     def close(self):

@@ -23,6 +23,7 @@ from ucscxenatoolspy.workflow.prepare import xena_prepare
 from ucscxenatoolspy.workflow.scan import xena_scan
 from ucscxenatoolspy.workflow.query_probe_map import xena_query_probe_map
 from ucscxenatoolspy.fetch.dense import (
+    clear_metadata_cache,
     fetch_dataset_samples,
     fetch_dataset_identifiers,
     has_probeMap,
@@ -32,6 +33,7 @@ from ucscxenatoolspy.fetch.dense import (
 from ucscxenatoolspy.query.molecule_value import (
     query_molecule_value,
     get_data,
+    get_data_batch,
 )
 
 from ucscxenatoolspy.tcga import (
@@ -62,6 +64,7 @@ __all__ = [
     "xena_query_probe_map",
     "QueryResult",
     # Fetch API
+    "clear_metadata_cache",
     "fetch_dataset_samples",
     "fetch_dataset_identifiers",
     "has_probeMap",
@@ -70,6 +73,7 @@ __all__ = [
     # Query API
     "query_molecule_value",
     "get_data",
+    "get_data_batch",
     # TCGA built-in data
     "tcga_clinical",
     "tcga_survival",

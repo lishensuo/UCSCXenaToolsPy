@@ -8,11 +8,14 @@ Mirrors R's fetch.R. Three primary data types:
 
 from __future__ import annotations
 
+import threading
 import time
 
+import httpx
 import numpy as np
 import pandas as pd
 
+from ucscxenatoolspy.api.client import _is_retryable_error
 from ucscxenatoolspy.api.datalog import (
     _p_dataset_fetch,
     _p_dataset_samples,
@@ -23,38 +26,120 @@ from ucscxenatoolspy.api.datalog import (
 from ucscxenatoolspy.core.xena_data import load_xena_data
 from ucscxenatoolspy.core.defaults import HOST_NAME_TO_URL
 
+_METADATA_CACHE_TTL_SECONDS = 3600.0
+_METADATA_LOCK = threading.Lock()
+_SAMPLES_CACHE: dict[tuple[str, str], tuple[float, tuple[str, ...]]] = {}
+_IDENTIFIERS_CACHE: dict[tuple[str, str], tuple[float, tuple[str, ...]]] = {}
 
-def fetch_dataset_samples(host: str, dataset: str, limit: int | None = None) -> list[str]:
+
+def clear_metadata_cache() -> None:
+    """Clear the in-memory TTL caches for dataset samples and identifiers."""
+    with _METADATA_LOCK:
+        _SAMPLES_CACHE.clear()
+        _IDENTIFIERS_CACHE.clear()
+
+
+def _cache_get(
+    cache: dict[tuple[str, str], tuple[float, tuple[str, ...]]],
+    key: tuple[str, str],
+) -> list[str] | None:
+    now = time.monotonic()
+    with _METADATA_LOCK:
+        entry = cache.get(key)
+        if entry is None:
+            return None
+        expires_at, values = entry
+        if now >= expires_at:
+            cache.pop(key, None)
+            return None
+        return list(values)
+
+
+def _cache_set(
+    cache: dict[tuple[str, str], tuple[float, tuple[str, ...]]],
+    key: tuple[str, str],
+    values: list[str],
+    ttl_seconds: float = _METADATA_CACHE_TTL_SECONDS,
+) -> None:
+    if not values or ttl_seconds <= 0:
+        return
+    with _METADATA_LOCK:
+        cache[key] = (time.monotonic() + ttl_seconds, tuple(values))
+
+
+def _is_non_retryable_query_error(exc: Exception) -> bool:
+    """Return True when retrying ``query_fn`` would only amplify a terminal error."""
+    if isinstance(exc, (ValueError, TypeError, KeyError)):
+        return True
+    if isinstance(exc, httpx.HTTPStatusError):
+        return not _is_retryable_error(exc)
+    if isinstance(exc, RuntimeError) and str(exc).startswith("Failed to query "):
+        # XenaClient.post already applied retry/backoff (or stopped on a 4xx).
+        return True
+    cause = exc.__cause__
+    if isinstance(cause, httpx.HTTPStatusError) and not _is_retryable_error(cause):
+        return True
+    return False
+
+
+def fetch_dataset_samples(
+    host: str,
+    dataset: str,
+    limit: int | None = None,
+    use_cache: bool = True,
+) -> list[str]:
     """Fetch sample IDs from a dataset.
 
     Args:
         host: Xena host URL.
         dataset: Dataset name.
         limit: Maximum number of samples to return. None = all.
+        use_cache: Reuse an in-memory TTL cache for full (``limit=None``) lookups.
 
     Returns:
         List of sample IDs.
     """
+    cache_key = (host, dataset)
+    if limit is None and use_cache:
+        cached = _cache_get(_SAMPLES_CACHE, cache_key)
+        if cached is not None:
+            return cached
+
     limit_val = -1 if limit is None else limit
     result = _p_dataset_samples(host, dataset, limit=limit_val)
     if isinstance(result, list):
-        return result
+        if limit is None and use_cache:
+            _cache_set(_SAMPLES_CACHE, cache_key, result)
+        return list(result)
     return []
 
 
-def fetch_dataset_identifiers(host: str, dataset: str) -> list[str]:
+def fetch_dataset_identifiers(
+    host: str,
+    dataset: str,
+    use_cache: bool = True,
+) -> list[str]:
     """Fetch identifiers (probes/genes) from a dataset.
 
     Args:
         host: Xena host URL.
         dataset: Dataset name.
+        use_cache: Reuse an in-memory TTL cache for identifier lookups.
 
     Returns:
         List of identifiers.
     """
+    cache_key = (host, dataset)
+    if use_cache:
+        cached = _cache_get(_IDENTIFIERS_CACHE, cache_key)
+        if cached is not None:
+            return cached
+
     result = _p_dataset_field(host, dataset)
     if isinstance(result, list):
-        return result
+        if use_cache:
+            _cache_set(_IDENTIFIERS_CACHE, cache_key, result)
+        return list(result)
     return []
 
 
@@ -136,9 +221,12 @@ def fetch_dense_values(
         TP53           5.799
     """
     # Fetch all samples/identifiers if not specified
+    samples_fetched = False
     if samples is None:
         samples = fetch_dataset_samples(host, dataset)
+        samples_fetched = True
 
+    identifiers_fetched = False
     if identifiers is None:
         if use_probeMap:
             # Get all identifiers from probeMap
@@ -147,25 +235,35 @@ def fetch_dense_values(
                 identifiers = list(pd.read_csv(url, sep="\t", usecols=[1]).iloc[:, 0])
             else:
                 identifiers = fetch_dataset_identifiers(host, dataset)
+                identifiers_fetched = True
         else:
             identifiers = fetch_dataset_identifiers(host, dataset)
+            identifiers_fetched = True
 
     if check:
-        # Validate samples
-        all_samples_set = set(fetch_dataset_samples(host, dataset))
-        valid_samples = [s for s in samples if s in all_samples_set]
-        if not valid_samples:
-            raise ValueError(f"No valid samples found for {host}/{dataset}")
-        samples = valid_samples
+        # Avoid refetching sample/identifier metadata already retrieved above.
+        if samples_fetched:
+            if not samples:
+                raise ValueError(f"No valid samples found for {host}/{dataset}")
+        else:
+            all_samples_set = set(fetch_dataset_samples(host, dataset))
+            valid_samples = [s for s in samples if s in all_samples_set]
+            if not valid_samples:
+                raise ValueError(f"No valid samples found for {host}/{dataset}")
+            samples = valid_samples
 
         # Validate identifiers — skip when using probeMap since identifiers
         # are gene symbols that won't match probe-level IDs (e.g. ENSG...)
         if not use_probeMap:
-            all_identifiers = fetch_dataset_identifiers(host, dataset)
-            valid_ids = [i for i in identifiers if i in set(all_identifiers)]
-            if not valid_ids:
-                raise ValueError(f"No valid identifiers found for {host}/{dataset}")
-            identifiers = valid_ids
+            if identifiers_fetched:
+                if not identifiers:
+                    raise ValueError(f"No valid identifiers found for {host}/{dataset}")
+            else:
+                all_identifiers = fetch_dataset_identifiers(host, dataset)
+                valid_ids = [i for i in identifiers if i in set(all_identifiers)]
+                if not valid_ids:
+                    raise ValueError(f"No valid identifiers found for {host}/{dataset}")
+                identifiers = valid_ids
 
     # Try probeMap path if requested
     if use_probeMap and has_probeMap(host, dataset):
@@ -225,18 +323,22 @@ def fetch_sparse_values(
 
 
 def _retry_query(query_fn, time_limit: float):
-    """Execute a query with timeout and retry logic."""
-    t_start = time.time()
-    last_error = None
+    """Execute a query with timeout and bounded retry logic."""
+    t_start = time.monotonic()
+    last_error: Exception | None = None
 
-    while time.time() - t_start < time_limit:
+    while True:
         try:
-            result = query_fn()
-            return result
+            return query_fn()
         except Exception as e:
+            if _is_non_retryable_query_error(e):
+                raise
             last_error = e
-            time.sleep(1)
+            remaining = time_limit - (time.monotonic() - t_start)
+            if remaining <= 0:
+                break
+            time.sleep(min(1.0, remaining))
 
     raise RuntimeError(
         f"Query timed out after {time_limit}s: {last_error}"
-    )
+    ) from last_error
