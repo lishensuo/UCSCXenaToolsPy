@@ -89,6 +89,27 @@ class TestXenaData:
         # 11 hosts have data in the bundled snapshot (tdiHub may be empty)
         assert df["XenaHosts"].nunique() >= 11
 
+    def test_load_xena_data_is_memoized_and_returns_isolated_copy(self):
+        from unittest.mock import patch
+        import ucscxenatoolspy.core.xena_data as xena_data_mod
+
+        fake = pd.DataFrame(
+            [{"XenaHosts": "https://tcga.xenahubs.net", "XenaDatasets": "ds1"}]
+        )
+        with xena_data_mod._XENA_DATA_LOCK:
+            previous = xena_data_mod._XENA_DATA_CACHE
+            xena_data_mod._XENA_DATA_CACHE = None
+        try:
+            with patch("ucscxenatoolspy.core.xena_data.pd.read_parquet", return_value=fake) as mock_read:
+                first = load_xena_data()
+                first.loc[0, "XenaDatasets"] = "MUTATED"
+                second = load_xena_data()
+                assert mock_read.call_count == 1
+                assert second.loc[0, "XenaDatasets"] == "ds1"
+        finally:
+            with xena_data_mod._XENA_DATA_LOCK:
+                xena_data_mod._XENA_DATA_CACHE = previous
+
 
 class TestXenaGenerate:
     def test_all_data(self):

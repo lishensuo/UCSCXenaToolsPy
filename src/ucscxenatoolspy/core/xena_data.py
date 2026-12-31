@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.resources
 import json
+import threading
 import time
 from pathlib import Path
 
@@ -18,6 +19,8 @@ _XENA_DATA_COLUMNS = [
     "DataSubtype", "Label", "Type", "AnatomicalOrigin", "SampleType",
     "Tags", "ProbeMap", "LongTitle", "Citation", "Version", "Unit", "Platform",
 ]
+_XENA_DATA_LOCK = threading.Lock()
+_XENA_DATA_CACHE: pd.DataFrame | None = None
 
 
 def _parse_json_metadata(text: str | None) -> dict:
@@ -119,19 +122,21 @@ def _query_host_datasets(host_url: str) -> pd.DataFrame:
 
 
 def load_xena_data() -> pd.DataFrame:
-    """Load the bundled XenaData metadata snapshot.
+    """Load the bundled XenaData metadata snapshot (memoized per process).
 
     Returns:
-        DataFrame with 17 columns of UCSC Xena dataset metadata.
+        DataFrame copy with 17 columns of UCSC Xena dataset metadata.
     """
-    pkg_data = importlib.resources.files("ucscxenatoolspy.data")
-    parquet_path = pkg_data / "xena_data.parquet"
-
-    if parquet_path.is_file():
-        return pd.read_parquet(parquet_path)
-
-    # Fallback: return empty DataFrame with correct schema
-    return pd.DataFrame(columns=_XENA_DATA_COLUMNS)
+    global _XENA_DATA_CACHE
+    with _XENA_DATA_LOCK:
+        if _XENA_DATA_CACHE is None:
+            pkg_data = importlib.resources.files("ucscxenatoolspy.data")
+            parquet_path = pkg_data / "xena_data.parquet"
+            if parquet_path.is_file():
+                _XENA_DATA_CACHE = pd.read_parquet(parquet_path)
+            else:
+                return pd.DataFrame(columns=_XENA_DATA_COLUMNS)
+        return _XENA_DATA_CACHE.copy()
 
 
 def xena_data_update(save_to_local: bool = False) -> pd.DataFrame:
@@ -199,6 +204,9 @@ def xena_data_update(save_to_local: bool = False) -> pd.DataFrame:
             data_dir.mkdir(exist_ok=True)
             parquet_path = data_dir / "xena_data.parquet"
             result.to_parquet(parquet_path, index=False)
+            global _XENA_DATA_CACHE
+            with _XENA_DATA_LOCK:
+                _XENA_DATA_CACHE = None
             print(f"Saved to {parquet_path}")
         except Exception as e:
             print(f"Warning: Could not save to local: {e}")

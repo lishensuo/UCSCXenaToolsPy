@@ -8,8 +8,10 @@ Mirrors R's fetch.R. Three primary data types:
 
 from __future__ import annotations
 
+import os
 import threading
 import time
+from typing import Any
 
 import httpx
 import numpy as np
@@ -25,18 +27,49 @@ from ucscxenatoolspy.api.datalog import (
 )
 from ucscxenatoolspy.core.xena_data import load_xena_data
 from ucscxenatoolspy.core.defaults import HOST_NAME_TO_URL
+from ucscxenatoolspy.utils.cache import (
+    clear_json_cache,
+    make_key,
+    read_json_cache,
+    write_json_cache,
+)
 
 _METADATA_CACHE_TTL_SECONDS = 3600.0
+_METADATA_DISK_CACHE_NAMESPACE = "meta"
+_METADATA_DISK_CACHE_TTL_SECONDS = 86400.0
 _METADATA_LOCK = threading.Lock()
 _SAMPLES_CACHE: dict[tuple[str, str], tuple[float, tuple[str, ...]]] = {}
 _IDENTIFIERS_CACHE: dict[tuple[str, str], tuple[float, tuple[str, ...]]] = {}
 
 
-def clear_metadata_cache() -> None:
-    """Clear the in-memory TTL caches for dataset samples and identifiers."""
+def _metadata_disk_ttl_seconds() -> float:
+    raw = os.environ.get("UCSCXENA_METADATA_DISK_TTL_SECONDS")
+    if raw is None or not raw.strip():
+        return _METADATA_DISK_CACHE_TTL_SECONDS
+    try:
+        ttl = float(raw.strip())
+    except ValueError:
+        return _METADATA_DISK_CACHE_TTL_SECONDS
+    return ttl if ttl > 0 else 0.0
+
+
+def _disk_metadata_key(kind: str, host: str, dataset: str) -> str:
+    return make_key(kind, host.rstrip("/"), dataset)
+
+
+def _as_nonempty_str_list(value: Any) -> list[str] | None:
+    if isinstance(value, list) and len(value) > 0 and all(isinstance(item, str) for item in value):
+        return list(value)
+    return None
+
+
+def clear_metadata_cache(include_disk: bool = True) -> None:
+    """Clear the in-memory (and optionally disk) TTL caches for dataset samples and identifiers."""
     with _METADATA_LOCK:
         _SAMPLES_CACHE.clear()
         _IDENTIFIERS_CACHE.clear()
+    if include_disk:
+        clear_json_cache(_METADATA_DISK_CACHE_NAMESPACE)
 
 
 def _cache_get(
@@ -99,17 +132,29 @@ def fetch_dataset_samples(
     Returns:
         List of sample IDs.
     """
-    cache_key = (host, dataset)
+    normalized_host = host.rstrip("/")
+    cache_key = (normalized_host, dataset)
+    disk_ttl = _metadata_disk_ttl_seconds() if (limit is None and use_cache) else 0.0
+    disk_key = _disk_metadata_key("dataset_samples", normalized_host, dataset)
     if limit is None and use_cache:
         cached = _cache_get(_SAMPLES_CACHE, cache_key)
         if cached is not None:
             return cached
+        if disk_ttl > 0:
+            disk_hit = _as_nonempty_str_list(
+                read_json_cache(_METADATA_DISK_CACHE_NAMESPACE, disk_key, max_age_seconds=disk_ttl)
+            )
+            if disk_hit is not None:
+                _cache_set(_SAMPLES_CACHE, cache_key, disk_hit)
+                return list(disk_hit)
 
     limit_val = -1 if limit is None else limit
     result = _p_dataset_samples(host, dataset, limit=limit_val)
     if isinstance(result, list):
-        if limit is None and use_cache:
+        if limit is None and use_cache and result:
             _cache_set(_SAMPLES_CACHE, cache_key, result)
+            if disk_ttl > 0:
+                write_json_cache(_METADATA_DISK_CACHE_NAMESPACE, disk_key, list(result))
         return list(result)
     return []
 
@@ -129,16 +174,28 @@ def fetch_dataset_identifiers(
     Returns:
         List of identifiers.
     """
-    cache_key = (host, dataset)
+    normalized_host = host.rstrip("/")
+    cache_key = (normalized_host, dataset)
+    disk_ttl = _metadata_disk_ttl_seconds() if use_cache else 0.0
+    disk_key = _disk_metadata_key("dataset_identifiers", normalized_host, dataset)
     if use_cache:
         cached = _cache_get(_IDENTIFIERS_CACHE, cache_key)
         if cached is not None:
             return cached
+        if disk_ttl > 0:
+            disk_hit = _as_nonempty_str_list(
+                read_json_cache(_METADATA_DISK_CACHE_NAMESPACE, disk_key, max_age_seconds=disk_ttl)
+            )
+            if disk_hit is not None:
+                _cache_set(_IDENTIFIERS_CACHE, cache_key, disk_hit)
+                return list(disk_hit)
 
     result = _p_dataset_field(host, dataset)
     if isinstance(result, list):
-        if use_cache:
+        if use_cache and result:
             _cache_set(_IDENTIFIERS_CACHE, cache_key, result)
+            if disk_ttl > 0:
+                write_json_cache(_METADATA_DISK_CACHE_NAMESPACE, disk_key, list(result))
         return list(result)
     return []
 

@@ -17,7 +17,9 @@ from ucscxenatoolspy.fetch.dense import (
 
 
 @pytest.fixture(autouse=True)
-def _clean_cache():
+def _clean_cache(tmp_path, monkeypatch):
+    monkeypatch.setenv("UCSCXENA_CACHE_DIR", str(tmp_path))
+    monkeypatch.delenv("UCSCXENA_METADATA_DISK_TTL_SECONDS", raising=False)
     clear_metadata_cache()
     yield
     clear_metadata_cache()
@@ -67,6 +69,54 @@ class TestMetadataCache:
         ) as mock_rpc:
             assert fetch_dataset_samples("https://tcga.xenahubs.net", "ds") == []
             assert fetch_dataset_samples("https://tcga.xenahubs.net", "ds") == ["S1"]
+            assert mock_rpc.call_count == 2
+
+    def test_disk_cache_survives_memory_clear_for_samples_and_identifiers(self):
+        with patch("ucscxenatoolspy.fetch.dense._p_dataset_samples", return_value=["S1", "S2"]) as mock_samples, \
+             patch("ucscxenatoolspy.fetch.dense._p_dataset_field", return_value=["TP53", "EGFR"]) as mock_fields:
+            assert fetch_dataset_samples("https://tcga.xenahubs.net/", "ds") == ["S1", "S2"]
+            assert fetch_dataset_identifiers("https://tcga.xenahubs.net/", "ds") == ["TP53", "EGFR"]
+            # Simulate a fresh worker subprocess: drop only in-memory caches.
+            clear_metadata_cache(include_disk=False)
+            assert fetch_dataset_samples("https://tcga.xenahubs.net", "ds") == ["S1", "S2"]
+            assert fetch_dataset_identifiers("https://tcga.xenahubs.net", "ds") == ["TP53", "EGFR"]
+            mock_samples.assert_called_once()
+            mock_fields.assert_called_once()
+
+    def test_disk_ttl_zero_disables_disk_metadata_cache(self, monkeypatch):
+        monkeypatch.setenv("UCSCXENA_METADATA_DISK_TTL_SECONDS", "0")
+        with patch("ucscxenatoolspy.fetch.dense._p_dataset_samples", return_value=["S1"]) as mock_rpc:
+            fetch_dataset_samples("https://tcga.xenahubs.net", "ds")
+            clear_metadata_cache(include_disk=False)
+            fetch_dataset_samples("https://tcga.xenahubs.net", "ds")
+            assert mock_rpc.call_count == 2
+
+    def test_expired_or_corrupt_disk_cache_falls_back_to_rpc(self, tmp_path):
+        import json
+        import time
+        from ucscxenatoolspy.fetch.dense import _disk_metadata_key
+
+        meta_dir = tmp_path / "meta"
+        meta_dir.mkdir(parents=True, exist_ok=True)
+        key = _disk_metadata_key("dataset_samples", "https://tcga.xenahubs.net", "ds")
+        cache_file = meta_dir / f"{key}.json"
+        cache_file.write_text(json.dumps({"cached_at": time.time() - 90000.0, "data": ["STALE"]}), encoding="utf-8")
+        with patch("ucscxenatoolspy.fetch.dense._p_dataset_samples", return_value=["FRESH"]) as mock_rpc:
+            assert fetch_dataset_samples("https://tcga.xenahubs.net", "ds") == ["FRESH"]
+            assert mock_rpc.call_count == 1
+        clear_metadata_cache(include_disk=False)
+        cache_file.write_text("{corrupt", encoding="utf-8")
+        with patch("ucscxenatoolspy.fetch.dense._p_dataset_samples", return_value=["RECOVERED"]) as mock_rpc:
+            assert fetch_dataset_samples("https://tcga.xenahubs.net", "ds") == ["RECOVERED"]
+            assert mock_rpc.call_count == 1
+
+    def test_clear_metadata_cache_clears_disk_by_default(self, tmp_path):
+        with patch("ucscxenatoolspy.fetch.dense._p_dataset_samples", return_value=["S1"]) as mock_rpc:
+            fetch_dataset_samples("https://tcga.xenahubs.net", "ds")
+            assert list((tmp_path / "meta").glob("*.json"))
+            clear_metadata_cache()
+            assert list((tmp_path / "meta").glob("*.json")) == []
+            fetch_dataset_samples("https://tcga.xenahubs.net", "ds")
             assert mock_rpc.call_count == 2
 
 
