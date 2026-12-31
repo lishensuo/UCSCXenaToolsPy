@@ -83,10 +83,10 @@ def _safe_eval_formula(formula: str, df: pd.DataFrame) -> pd.Series:
 
 def _resolve_host(dataset: str, host: str | None) -> str:
     if host is None:
-        return _auto_detect_host(dataset)
+        return _auto_detect_host(dataset).rstrip("/")
     if host in HOST_NAME_TO_URL:
-        return HOST_NAME_TO_URL[host]
-    return host
+        return HOST_NAME_TO_URL[host].rstrip("/")
+    return host.rstrip("/")
 
 
 def get_data(
@@ -216,9 +216,12 @@ def get_data_batch(
 
         for ident in missing:
             if ident not in series_by_id:
-                series_by_id[ident] = get_data(
-                    dataset, ident, host=resolved_host, cache=cache
-                )
+                try:
+                    series_by_id[ident] = get_data(
+                        dataset, ident, host=resolved_host, cache=cache
+                    )
+                except ValueError:
+                    series_by_id[ident] = pd.Series(dtype=float, name=ident)
 
     return pd.DataFrame({ident: series_by_id[ident] for ident in unique_ids})
 

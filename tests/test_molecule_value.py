@@ -11,13 +11,17 @@ import pandas as pd
 import pytest
 
 from ucscxenatoolspy.utils.cache import (
+    clear_json_cache,
     get_cache_dir,
     make_cache_key,
     read_cache,
+    read_json_cache,
     write_cache,
+    write_json_cache,
 )
 from ucscxenatoolspy.query.molecule_value import (
     _extract_formula_variables,
+    _resolve_host,
     _safe_eval_formula,
     get_data,
     get_data_batch,
@@ -69,6 +73,36 @@ class TestCacheIO:
         path = cache_dir / "corrupt.pkl"
         path.write_text("not a pickle")
         assert read_cache("corrupt") is None
+
+    def test_atomic_write_leaves_no_tmp_and_supports_overwrite(self, tmp_cache):
+        write_cache("atomic_key", {"values": [1.0], "index": ["S1"]})
+        write_cache("atomic_key", {"values": [2.0], "index": ["S1"]})
+        assert read_cache("atomic_key") == {"values": [2.0], "index": ["S1"]}
+        assert list(tmp_cache.glob("*.tmp")) == []
+        assert list(tmp_cache.glob(".*.tmp")) == []
+
+    def test_json_cache_roundtrip_expiry_corrupt_and_clear(self, tmp_cache):
+        import json
+        import time
+
+        write_json_cache("meta", "entry1", ["S1", "S2"])
+        assert read_json_cache("meta", "entry1", max_age_seconds=60.0) == ["S1", "S2"]
+        assert list((tmp_cache / "meta").glob(".*.tmp")) == []
+        assert read_json_cache("meta", "entry1", max_age_seconds=0.0) is None
+
+        stale_path = tmp_cache / "meta" / "stale.json"
+        stale_path.write_text(json.dumps({"cached_at": time.time() - 120.0, "data": ["OLD"]}), encoding="utf-8")
+        assert read_json_cache("meta", "stale", max_age_seconds=60.0) is None
+
+        corrupt_path = tmp_cache / "meta" / "corrupt.json"
+        corrupt_path.write_text("{not-json", encoding="utf-8")
+        assert read_json_cache("meta", "corrupt", max_age_seconds=60.0) is None
+
+        leftover_tmp = tmp_cache / "meta" / ".entry1.abc.tmp"
+        leftover_tmp.write_text("partial", encoding="utf-8")
+        clear_json_cache("meta")
+        assert read_json_cache("meta", "entry1") is None
+        assert not leftover_tmp.exists()
 
 
 class TestExtractFormulaVariables:
@@ -199,6 +233,30 @@ class TestGetDataBatch:
     def test_empty_identifiers(self):
         df = get_data_batch("ds", [], host="https://tcga.xenahubs.net")
         assert df.empty
+
+    def test_partial_missing_value_error_preserves_valid_columns(self):
+        batch_df = pd.DataFrame([[1.5, 2.5]], index=["TP53"], columns=["S1", "S2"])
+
+        def fake_get_data(dataset, ident, host=None, cache=True):
+            if ident == "MISSING_GENE":
+                raise ValueError("Length of values (0) does not match length of index (2)")
+            raise AssertionError(f"unexpected fallback for {ident}")
+
+        with patch("ucscxenatoolspy.query.molecule_value.read_cache", return_value=None), \
+             patch("ucscxenatoolspy.query.molecule_value.has_probeMap", return_value=False), \
+             patch("ucscxenatoolspy.query.molecule_value.fetch_dense_values", return_value=batch_df), \
+             patch("ucscxenatoolspy.query.molecule_value.write_cache"), \
+             patch("ucscxenatoolspy.query.molecule_value.get_data", side_effect=fake_get_data):
+            df = get_data_batch("ds", ["TP53", "MISSING_GENE"], host="https://tcga.xenahubs.net/")
+        assert list(df.columns) == ["TP53", "MISSING_GENE"]
+        assert df["TP53"].tolist() == [1.5, 2.5]
+        assert bool(df["MISSING_GENE"].isna().all())
+
+    def test_resolve_host_strips_trailing_slash(self):
+        assert _resolve_host("ds", "https://tcga.xenahubs.net/") == "https://tcga.xenahubs.net"
+        k1 = make_cache_key("TP53", "ds", _resolve_host("ds", "https://tcga.xenahubs.net/"))
+        k2 = make_cache_key("TP53", "ds", _resolve_host("ds", "https://tcga.xenahubs.net"))
+        assert k1 == k2
 
 
 class TestQueryMoleculeValue:

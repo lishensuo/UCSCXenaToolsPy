@@ -6,6 +6,8 @@ import hashlib
 import json
 import os
 import pickle
+import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
@@ -54,11 +56,100 @@ def read_cache(key: str) -> Any | None:
         return None
 
 
-def write_cache(key: str, data: Any) -> None:
-    """Write data to cache. Silently ignores failures."""
-    path = get_cache_dir() / f"{key}.pkl"
+def _unlink_quietly(path: str | Path) -> None:
     try:
-        with open(path, "wb") as f:
-            pickle.dump(data, f)
-    except Exception:
+        os.unlink(path)
+    except OSError:
         pass
+
+
+def write_cache(key: str, data: Any) -> None:
+    """Atomically write data to cache. Silently ignores failures."""
+    cache_dir = get_cache_dir()
+    path = cache_dir / f"{key}.pkl"
+    tmp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=cache_dir,
+            prefix=f".{key}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp_file:
+            tmp_path = tmp_file.name
+            pickle.dump(data, tmp_file)
+            tmp_file.flush()
+        os.replace(tmp_path, path)
+    except Exception:
+        if tmp_path is not None:
+            _unlink_quietly(tmp_path)
+
+
+def read_json_cache(
+    namespace: str,
+    key: str,
+    *,
+    max_age_seconds: float | None = None,
+) -> Any | None:
+    """Read a namespaced JSON cache entry, returning None on miss, expiry, or corruption."""
+    path = get_cache_dir() / namespace / f"{key}.json"
+    if not path.is_file():
+        return None
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            payload = json.load(f)
+    except Exception:
+        return None
+    if not isinstance(payload, dict) or "data" not in payload:
+        return None
+    if max_age_seconds is not None:
+        cached_at = payload.get("cached_at")
+        if (
+            max_age_seconds <= 0
+            or isinstance(cached_at, bool)
+            or not isinstance(cached_at, (int, float))
+            or (time.time() - float(cached_at)) >= max_age_seconds
+        ):
+            return None
+    return payload.get("data")
+
+
+def write_json_cache(namespace: str, key: str, data: Any) -> None:
+    """Atomically write a namespaced JSON cache entry. Silently ignores failures."""
+    tmp_path: str | None = None
+    try:
+        ns_dir = get_cache_dir() / namespace
+        ns_dir.mkdir(parents=True, exist_ok=True)
+        path = ns_dir / f"{key}.json"
+        envelope = {"cached_at": time.time(), "data": data}
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=ns_dir,
+            prefix=f".{key}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp_file:
+            tmp_path = tmp_file.name
+            json.dump(envelope, tmp_file)
+            tmp_file.flush()
+        os.replace(tmp_path, path)
+    except Exception:
+        if tmp_path is not None:
+            _unlink_quietly(tmp_path)
+
+
+def clear_json_cache(namespace: str) -> None:
+    """Remove ``*.json`` and ``.*.tmp`` files inside a cache namespace directory."""
+    try:
+        ns_dir = get_cache_dir() / namespace
+    except Exception:
+        return
+    if not ns_dir.is_dir():
+        return
+    for entry in ns_dir.iterdir():
+        if entry.is_file() and (
+            entry.suffix == ".json"
+            or (entry.name.startswith(".") and entry.suffix == ".tmp")
+        ):
+            _unlink_quietly(entry)
