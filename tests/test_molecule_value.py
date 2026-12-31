@@ -20,6 +20,7 @@ from ucscxenatoolspy.query.molecule_value import (
     _extract_formula_variables,
     _safe_eval_formula,
     get_data,
+    get_data_batch,
     query_molecule_value,
 )
 
@@ -142,6 +143,64 @@ class TestGetData:
             mock_write.assert_called_once()
 
 
+class TestGetDataBatch:
+    @pytest.fixture(autouse=True)
+    def tmp_cache(self, tmp_path):
+        with patch("ucscxenatoolspy.utils.cache.get_cache_dir", return_value=tmp_path):
+            yield tmp_path
+
+    def test_mixed_cache_hit_and_single_batch_fetch(self):
+        cached_tp53 = {"values": [1.0, 2.0], "index": ["S1", "S2"]}
+
+        def fake_read(key):
+            if key == make_cache_key("TP53", "ccle_expression", "https://tcga.xenahubs.net"):
+                return cached_tp53
+            return None
+
+        batch_df = pd.DataFrame(
+            [[3.0, 4.0], [5.0, 6.0]],
+            index=["KRAS", "PTEN"],
+            columns=["S1", "S2"],
+        )
+        with patch("ucscxenatoolspy.query.molecule_value.read_cache", side_effect=fake_read), \
+             patch("ucscxenatoolspy.query.molecule_value.has_probeMap", return_value=False), \
+             patch("ucscxenatoolspy.query.molecule_value.fetch_dense_values", return_value=batch_df) as mock_fetch, \
+             patch("ucscxenatoolspy.query.molecule_value.write_cache") as mock_write:
+            df = get_data_batch(
+                "ccle_expression",
+                ["TP53", "KRAS", "PTEN", "KRAS"],
+                host="https://tcga.xenahubs.net",
+                cache=True,
+            )
+            assert list(df.columns) == ["TP53", "KRAS", "PTEN"]
+            assert df["TP53"].tolist() == [1.0, 2.0]
+            assert df["KRAS"].tolist() == [3.0, 4.0]
+            assert df["PTEN"].tolist() == [5.0, 6.0]
+            mock_fetch.assert_called_once_with(
+                "https://tcga.xenahubs.net",
+                "ccle_expression",
+                identifiers=["KRAS", "PTEN"],
+                samples=None,
+                check=False,
+                use_probeMap=False,
+            )
+            assert mock_write.call_count == 2
+
+    def test_network_error_fails_fast_without_per_gene_fallback(self):
+        with patch("ucscxenatoolspy.query.molecule_value.read_cache", return_value=None), \
+             patch("ucscxenatoolspy.query.molecule_value.has_probeMap", return_value=False), \
+             patch("ucscxenatoolspy.query.molecule_value.fetch_dense_values",
+                   side_effect=RuntimeError("Failed to query https://gdc.xenahubs.net/data/ after 3 attempt(s): timed out")), \
+             patch("ucscxenatoolspy.query.molecule_value.get_data") as mock_single:
+            with pytest.raises(RuntimeError, match="Failed to query"):
+                get_data_batch("ds", ["TP53", "KRAS"], host="https://gdc.xenahubs.net")
+            mock_single.assert_not_called()
+
+    def test_empty_identifiers(self):
+        df = get_data_batch("ds", [], host="https://tcga.xenahubs.net")
+        assert df.empty
+
+
 class TestQueryMoleculeValue:
     @pytest.fixture(autouse=True)
     def tmp_cache(self, tmp_path):
@@ -155,21 +214,21 @@ class TestQueryMoleculeValue:
             pd.testing.assert_series_equal(result, mock_series)
 
     def test_formula_mode(self):
-        tp53 = pd.Series([1, 2, 3], index=["S1", "S2", "S3"], name="TP53")
-        kras = pd.Series([4, 5, 6], index=["S1", "S2", "S3"], name="KRAS")
+        batch_df = pd.DataFrame(
+            {"TP53": [1, 2, 3], "KRAS": [4, 5, 6]},
+            index=["S1", "S2", "S3"],
+        )
 
-        def mock_get_data(dataset, identifier, **kwargs):
-            if identifier == "TP53":
-                return tp53
-            return kras
-
-        with patch("ucscxenatoolspy.query.molecule_value.get_data", side_effect=mock_get_data):
+        with patch("ucscxenatoolspy.query.molecule_value.get_data_batch", return_value=batch_df) as mock_batch:
             result = query_molecule_value("ccle_expression", "TP53 + KRAS", host="https://tcga.xenahubs.net")
             expected = pd.Series([5, 7, 9], index=["S1", "S2", "S3"], name="TP53 + KRAS")
             pd.testing.assert_series_equal(result, expected)
+            mock_batch.assert_called_once_with(
+                "ccle_expression", ["TP53", "KRAS"], host="https://tcga.xenahubs.net", cache=True
+            )
 
     def test_formula_failure_returns_na(self):
-        with patch("ucscxenatoolspy.query.molecule_value.get_data", side_effect=RuntimeError("bad")):
+        with patch("ucscxenatoolspy.query.molecule_value.get_data_batch", side_effect=RuntimeError("bad")):
             result = query_molecule_value("ccle_expression", "TP53 + KRAS", host="https://tcga.xenahubs.net")
             assert result.iloc[0] is np.nan or pd.isna(result.iloc[0])
 

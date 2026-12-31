@@ -81,6 +81,14 @@ def _safe_eval_formula(formula: str, df: pd.DataFrame) -> pd.Series:
     return pd.Series(result, index=df.index, name=formula)
 
 
+def _resolve_host(dataset: str, host: str | None) -> str:
+    if host is None:
+        return _auto_detect_host(dataset)
+    if host in HOST_NAME_TO_URL:
+        return HOST_NAME_TO_URL[host]
+    return host
+
+
 def get_data(
     dataset: str,
     identifier: str,
@@ -101,10 +109,7 @@ def get_data(
     Returns:
         pd.Series indexed by sample name with molecular values.
     """
-    if host is None:
-        host = _auto_detect_host(dataset)
-    elif host in HOST_NAME_TO_URL:
-        host = HOST_NAME_TO_URL[host]
+    host = _resolve_host(dataset, host)
 
     # Check cache
     if cache:
@@ -134,6 +139,88 @@ def get_data(
         write_cache(key, {"values": series.tolist(), "index": series.index.tolist()})
 
     return series
+
+
+def get_data_batch(
+    dataset: str,
+    identifiers: list[str] | tuple[str, ...],
+    host: str | None = None,
+    cache: bool = True,
+) -> pd.DataFrame:
+    """Fetch molecular data for multiple identifiers in a single batch query.
+
+    Checks the per-identifier file cache first and issues one
+    ``fetch_dense_values`` call for all missing identifiers, falling back to
+    per-identifier ``get_data`` only for partial/non-network batch failures.
+
+    Args:
+        dataset: Dataset name (e.g. "ccle_expression").
+        identifiers: Gene symbols or probe IDs.
+        host: Xena host URL or short name. None = auto-detect from metadata.
+        cache: Whether to use file-based caching.
+
+    Returns:
+        pd.DataFrame indexed by sample name with columns matching ``identifiers``.
+    """
+    unique_ids = list(dict.fromkeys(identifiers))
+    if not unique_ids:
+        return pd.DataFrame()
+
+    resolved_host = _resolve_host(dataset, host)
+    series_by_id: dict[str, pd.Series] = {}
+    missing: list[str] = []
+
+    for ident in unique_ids:
+        if cache:
+            key = make_cache_key(ident, dataset, resolved_host)
+            cached = read_cache(key)
+            if cached is not None:
+                series_by_id[ident] = pd.Series(
+                    cached["values"], index=cached["index"], name=ident
+                )
+                continue
+        missing.append(ident)
+
+    if missing:
+        use_probe = has_probeMap(resolved_host, dataset)
+        try:
+            df = fetch_dense_values(
+                resolved_host,
+                dataset,
+                identifiers=missing,
+                samples=None,
+                check=False,
+                use_probeMap=use_probe,
+            )
+        except Exception as exc:
+            if isinstance(exc, RuntimeError) and str(exc).startswith("Failed to query "):
+                raise
+            df = pd.DataFrame()
+
+        if isinstance(df, pd.DataFrame) and len(df) > 0:
+            for ident in missing:
+                if ident not in df.index:
+                    continue
+                row = df.loc[ident]
+                if isinstance(row, pd.DataFrame):
+                    row = row.iloc[0]
+                series = row.copy()
+                series.name = ident
+                series_by_id[ident] = series
+                if cache:
+                    key = make_cache_key(ident, dataset, resolved_host)
+                    write_cache(
+                        key,
+                        {"values": series.tolist(), "index": series.index.tolist()},
+                    )
+
+        for ident in missing:
+            if ident not in series_by_id:
+                series_by_id[ident] = get_data(
+                    dataset, ident, host=resolved_host, cache=cache
+                )
+
+    return pd.DataFrame({ident: series_by_id[ident] for ident in unique_ids})
 
 
 def query_molecule_value(
@@ -171,11 +258,7 @@ def query_molecule_value(
         print(f"Querying multiple identifiers: {', '.join(variables)}")
 
         try:
-            dfs = {}
-            for var in variables:
-                dfs[var] = get_data(dataset, var, host=host, cache=cache)
-
-            df = pd.DataFrame(dfs)
+            df = get_data_batch(dataset, variables, host=host, cache=cache)
             result = _safe_eval_formula(molecule, df)
             return result
 
